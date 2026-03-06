@@ -1,0 +1,1680 @@
+import AppKit
+import Combine
+import Defaults
+import KeyboardShortcuts
+import ObjectiveC
+import SwiftUI
+import UniformTypeIdentifiers
+
+// An ultra-smooth, virtualized AppKit editor using NSOutlineView.
+// Keeps file-format JSON unchanged by converting the tree to/from
+// our existing Action/Group structs.
+
+struct ConfigOutlineEditorView: NSViewRepresentable {
+  @Binding var root: Group
+  var onChange: ((Group) -> Void)? = nil
+  @EnvironmentObject private var userConfig: UserConfig
+
+  func makeNSView(context: Context) -> NSScrollView {
+    let controller = OutlineController()
+    controller.onChange = { updatedRoot in
+      onChange?(updatedRoot)
+      root = updatedRoot
+    }
+    controller.userConfig = userConfig
+    context.coordinator.controller = controller
+
+    let scroll = NSScrollView()
+    scroll.hasVerticalScroller = true
+    scroll.hasHorizontalScroller = false
+    scroll.drawsBackground = true
+    scroll.backgroundColor = .windowBackgroundColor
+    controller.outline.backgroundColor = .windowBackgroundColor
+    scroll.documentView = controller.outline
+    controller.render(root: root)
+    return scroll
+  }
+
+  func updateNSView(_ nsView: NSScrollView, context: Context) {
+    context.coordinator.controller?.userConfig = userConfig
+    context.coordinator.controller?.render(root: root)
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+  class Coordinator { fileprivate var controller: OutlineController? }
+}
+
+// MARK: - Outline Controller
+
+class OutlineController: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
+  let outline = NSOutlineView()
+  private let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
+  private let actionID = NSUserInterfaceItemIdentifier("ActionCell")
+  private let groupID = NSUserInterfaceItemIdentifier("GroupCell")
+  private var rootNode: EditorNode = EditorNode.group(Group(key: nil, actions: []))
+  var onChange: ((Group) -> Void)?
+  var userConfig: UserConfig? {
+    didSet {
+      guard userConfig !== oldValue else { return }
+      validationCancellable = userConfig?
+        .$validationErrors
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _ in
+          self?.applyValidationErrors()
+        }
+    }
+  }
+  private var observers: [NSObjectProtocol] = []
+  private var didApplyInitialExpansion = false
+  private let expandedDefaultsKey = "ConfigOutlineEditor.ExpandedIndexPaths"
+  private let dragType = NSPasteboard.PasteboardType("com.leaderkey.node")
+  private var lastRenderedRoot: Group?
+  private var validationCancellable: AnyCancellable?
+  private var skipNextRender = false
+
+  override init() {
+    super.init()
+    outline.rowHeight = 36
+    outline.headerView = nil
+    outline.usesAlternatingRowBackgroundColors = false
+    outline.style = .sourceList
+    outline.allowsColumnReordering = false
+    outline.allowsMultipleSelection = true
+    outline.intercellSpacing = NSSize(width: 0, height: 4)
+    outline.addTableColumn(column)
+    outline.outlineTableColumn = column
+    outline.delegate = self
+    outline.dataSource = self
+    outline.registerForDraggedTypes([dragType, .fileURL])
+    outline.setDraggingSourceOperationMask(.move, forLocal: true)
+
+    let nc = NotificationCenter.default
+    observers.append(
+      nc.addObserver(forName: .lkExpandAll, object: nil, queue: .main) { [weak self] _ in
+        guard let self else { return }
+        self.expandAll()
+        self.saveCurrentExpandedState()
+      })
+    observers.append(
+      nc.addObserver(forName: .lkCollapseAll, object: nil, queue: .main) { [weak self] _ in
+        guard let self else { return }
+        self.collapseAll()
+        self.saveCurrentExpandedState()
+      })
+    observers.append(
+      nc.addObserver(forName: .lkSortAZ, object: nil, queue: .main) { [weak self] _ in
+        self?.sortAll()
+      })
+  }
+
+  deinit {
+    for o in observers {
+      NotificationCenter.default.removeObserver(o)
+    }
+  }
+
+  func render(root: Group) {
+    if skipNextRender {
+      lastRenderedRoot = root
+      skipNextRender = false
+      applyValidationErrors()
+      return
+    }
+
+    if let last = lastRenderedRoot, last == root { return }
+    let expandedIDs = collectExpandedIDs()
+    let savedPaths = loadExpandedState() ?? Set<String>()
+    let scrollPosition = outline.enclosingScrollView?.documentVisibleRect.origin ?? .zero
+
+    rootNode = EditorNode.from(group: root)
+    outline.reloadData()
+
+    if !savedPaths.isEmpty {
+      restoreExpandedState(savedPaths)
+    } else if !expandedIDs.isEmpty {
+      restoreExpandedByIDs(expandedIDs)
+    } else if !didApplyInitialExpansion {
+      outline.expandItem(nil, expandChildren: true)
+    }
+    didApplyInitialExpansion = true
+    lastRenderedRoot = root
+
+    DispatchQueue.main.async {
+      self.outline.enclosingScrollView?.documentView?.scroll(scrollPosition)
+      self.applyValidationErrors()
+    }
+  }
+
+  // MARK: DataSource
+  func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+    let node = (item as? EditorNode) ?? rootNode
+    return node.children.count
+  }
+
+  func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+    guard let node = item as? EditorNode else { return false }
+    return node.isGroup
+  }
+
+  func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+    let node = (item as? EditorNode) ?? rootNode
+    return node.children[index]
+  }
+
+  // MARK: Delegate
+  func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any)
+    -> NSView?
+  {
+    guard let node = item as? EditorNode else { return nil }
+
+    if node.isGroup {
+      let cell =
+        outlineView.makeView(withIdentifier: groupID, owner: self) as? GroupCellView
+        ?? GroupCellView(identifier: groupID)
+      let path = indexPath(for: node) ?? []
+      cell.configure(
+        node: node,
+        validationError: userConfig?.validationError(at: path),
+        onChange: { [weak self] payload in
+          guard let self = self else { return }
+          node.apply(payload)
+          self.propagateRootChange()
+        },
+        onDelete: { [weak self] in
+          guard let self = self else { return }
+          node.deleteFromParent()
+          outlineView.reloadData()
+          self.propagateRootChange()
+        },
+        onDuplicate: { [weak self] in
+          guard let self = self else { return }
+          node.duplicateInParent()
+          outlineView.reloadData()
+          self.propagateRootChange()
+        },
+        onAddAction: { [weak self] in
+          guard let self else { return }
+          node.children.append(
+            EditorNode.action(Action(key: "", type: .application, value: ""), parent: node))
+          outlineView.reloadData()
+          outlineView.expandItem(node)
+          self.saveCurrentExpandedState()
+          self.propagateRootChange()
+        },
+        onAddGroup: { [weak self] in
+          guard let self else { return }
+          node.children.append(EditorNode.group(Group(key: "", actions: []), parent: node))
+          outlineView.reloadData()
+          outlineView.expandItem(node)
+          self.saveCurrentExpandedState()
+          self.propagateRootChange()
+        },
+        getSelectedNodes: { [weak self] in
+          return self?.selectedNodes() ?? []
+        },
+        onBulkDelete: { [weak self] in
+          guard let self else { return }
+          let nodes = self.selectedNodes()
+          for n in nodes { n.deleteFromParent() }
+          outlineView.reloadData()
+          self.propagateRootChange()
+        },
+        onBulkSetOpenWith: { [weak self] in
+          guard let self else { return }
+          self.handleBulkSetOpenWith()
+        },
+        onBulkSetAppIcon: { [weak self] in
+          guard let self else { return }
+          self.handleBulkSetAppIcon()
+        },
+        onBulkSetSymbol: { [weak self] symbol in
+          guard let self else { return }
+          self.handleBulkSetSymbol(symbol: symbol)
+        },
+        onBulkClearIcon: { [weak self] in
+          guard let self else { return }
+          self.handleBulkClearIcon()
+        })
+      return cell
+    } else {
+      let cell =
+        outlineView.makeView(withIdentifier: actionID, owner: self) as? ActionCellView
+        ?? ActionCellView(identifier: actionID)
+      let path = indexPath(for: node) ?? []
+      cell.configure(
+        node: node,
+        validationError: userConfig?.validationError(at: path),
+        onChange: { [weak self] payload in
+          guard let self = self else { return }
+          node.apply(payload)
+          self.propagateRootChange()
+        },
+        onDelete: { [weak self] in
+          guard let self = self else { return }
+          node.deleteFromParent()
+          outlineView.reloadData()
+          self.propagateRootChange()
+        },
+        onDuplicate: { [weak self] in
+          guard let self = self else { return }
+          node.duplicateInParent()
+          outlineView.reloadData()
+          self.propagateRootChange()
+        },
+        getSelectedNodes: { [weak self] in
+          return self?.selectedNodes() ?? []
+        },
+        onBulkDelete: { [weak self] in
+          guard let self else { return }
+          let nodes = self.selectedNodes()
+          for n in nodes { n.deleteFromParent() }
+          outlineView.reloadData()
+          self.propagateRootChange()
+        },
+        onBulkSetOpenWith: { [weak self] in
+          guard let self else { return }
+          self.handleBulkSetOpenWith()
+        },
+        onBulkSetAppIcon: { [weak self] in
+          guard let self else { return }
+          self.handleBulkSetAppIcon()
+        },
+        onBulkSetSymbol: { [weak self] symbol in
+          guard let self else { return }
+          self.handleBulkSetSymbol(symbol: symbol)
+        },
+        onBulkClearIcon: { [weak self] in
+          guard let self else { return }
+          self.handleBulkClearIcon()
+        })
+      return cell
+    }
+  }
+
+  private func handleBulkSetOpenWith() {
+    let nodes = selectedNodes()
+    let actionNodes = nodes.compactMap { node -> EditorNode? in
+      guard case .action(let action) = node.kind else { return nil }
+      if action.type == .folder || action.type == .file || action.type == .url {
+        return node
+      }
+      return nil
+    }
+    guard !actionNodes.isEmpty else { return }
+
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.applicationBundle, .application]
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.directoryURL = URL(fileURLWithPath: "/Applications")
+    panel.message = "Choose an application to open \(actionNodes.count) item(s) with"
+    if panel.runModal() == .OK, let url = panel.url {
+      for node in actionNodes {
+        if case .action(var action) = node.kind {
+          action.openWith = url.path
+          node.kind = .action(action)
+        }
+      }
+      outline.reloadData()
+      propagateRootChange()
+    }
+  }
+
+  private func handleBulkSetAppIcon() {
+    let nodes = selectedNodes()
+    guard !nodes.isEmpty else { return }
+
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.applicationBundle, .application]
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.directoryURL = URL(fileURLWithPath: "/Applications")
+    panel.message = "Choose an application icon for \(nodes.count) item(s)"
+    if panel.runModal() == .OK, let url = panel.url {
+      for node in nodes {
+        switch node.kind {
+        case .action(var action):
+          action.iconPath = url.path
+          node.kind = .action(action)
+        case .group(var group):
+          group.iconPath = url.path
+          node.kind = .group(group)
+        }
+      }
+      outline.reloadData()
+      propagateRootChange()
+    }
+  }
+
+  private func handleBulkSetSymbol(symbol: String) {
+    let nodes = selectedNodes()
+    guard !nodes.isEmpty else { return }
+
+    for node in nodes {
+      switch node.kind {
+      case .action(var action):
+        action.iconPath = symbol
+        node.kind = .action(action)
+      case .group(var group):
+        group.iconPath = symbol
+        node.kind = .group(group)
+      }
+    }
+    outline.reloadData()
+    propagateRootChange()
+  }
+
+  private func handleBulkClearIcon() {
+    let nodes = selectedNodes()
+    guard !nodes.isEmpty else { return }
+
+    for node in nodes {
+      switch node.kind {
+      case .action(var action):
+        action.iconPath = nil
+        node.kind = .action(action)
+      case .group(var group):
+        group.iconPath = nil
+        node.kind = .group(group)
+      }
+    }
+    outline.reloadData()
+    propagateRootChange()
+  }
+
+  func outlineView(_ outlineView: NSOutlineView, shouldEdit tableColumn: NSTableColumn?, item: Any)
+    -> Bool
+  {
+    return true
+  }
+
+  // MARK: Expand/Collapse helpers
+  private func expandAll() {
+    outline.expandItem(nil, expandChildren: true)
+  }
+
+  private func collapseAll() {
+    outline.collapseItem(nil, collapseChildren: true)
+  }
+
+  private func applyValidationErrors() {
+    guard let userConfig else { return }
+
+    let rows = outline.numberOfRows
+    guard rows > 0 else { return }
+
+    for row in 0..<rows {
+      guard let node = outline.item(atRow: row) as? EditorNode else { continue }
+      let path = indexPath(for: node) ?? []
+      let validation = userConfig.validationError(at: path)
+
+      guard let view = outline.view(atColumn: 0, row: row, makeIfNecessary: false) else {
+        continue
+      }
+
+      if let actionCell = view as? ActionCellView {
+        actionCell.applyValidation(validation)
+      } else if let groupCell = view as? GroupCellView {
+        groupCell.applyValidation(validation)
+      }
+    }
+  }
+
+  private func propagateRootChange() {
+    skipNextRender = true
+    onChange?(rootNode.toGroup())
+  }
+
+  func selectedNodes() -> [EditorNode] {
+    return outline.selectedRowIndexes.compactMap { outline.item(atRow: $0) as? EditorNode }
+  }
+
+  // MARK: Persisted expansion state
+  func indexPath(for node: EditorNode) -> [Int]? {
+    var path: [Int] = []
+    var current: EditorNode? = node
+    while let n = current, let p = n.parent {
+      guard let idx = p.children.firstIndex(where: { $0 === n }) else { return nil }
+      path.insert(idx, at: 0)
+      current = p
+    }
+    return path
+  }
+
+  private func node(at path: [Int]) -> EditorNode? {
+    var node: EditorNode = rootNode
+    var cursor = path[...]
+    while let first = cursor.first {
+      guard first >= 0 && first < node.children.count else { return nil }
+      node = node.children[first]
+      cursor = cursor.dropFirst()
+    }
+    return node
+  }
+
+  private func encode(path: [Int]) -> String { path.map(String.init).joined(separator: ".") }
+  private func decode(path: String) -> [Int] { path.split(separator: ".").compactMap { Int($0) } }
+
+  private func collectExpandedPaths() -> Set<String> {
+    var set: Set<String> = []
+    func walk(node: EditorNode, path: [Int]) {
+      if node.isGroup && outline.isItemExpanded(node) {
+        set.insert(encode(path: path))
+      }
+      for (i, child) in node.children.enumerated() {
+        walk(node: child, path: path + [i])
+      }
+    }
+    for (i, child) in rootNode.children.enumerated() { walk(node: child, path: [i]) }
+    return set
+  }
+
+  private func collectExpandedIDs() -> Set<UUID> {
+    var set: Set<UUID> = []
+    func walk(node: EditorNode) {
+      if node.isGroup && outline.isItemExpanded(node) { set.insert(node.id) }
+      for child in node.children { walk(node: child) }
+    }
+    walk(node: rootNode)
+    return set
+  }
+
+  private func saveCurrentExpandedState() {
+    let set = collectExpandedPaths()
+    UserDefaults.standard.set(Array(set), forKey: expandedDefaultsKey)
+  }
+
+  private func loadExpandedState() -> Set<String>? {
+    if let arr = UserDefaults.standard.array(forKey: expandedDefaultsKey) as? [String] {
+      return Set(arr)
+    }
+    return nil
+  }
+
+  private func restoreExpandedState(_ saved: Set<String>) {
+    for key in saved.sorted() {
+      let path = decode(path: key)
+      if let n = node(at: path) { outline.expandItem(n, expandChildren: false) }
+    }
+  }
+
+  private func restoreExpandedByIDs(_ ids: Set<UUID>) {
+    func walk(node: EditorNode) {
+      if ids.contains(node.id) { outline.expandItem(node, expandChildren: false) }
+      for child in node.children { walk(node: child) }
+    }
+    walk(node: rootNode)
+  }
+
+  // MARK: NSOutlineViewDelegate expansion tracking
+  func outlineView(_ outlineView: NSOutlineView, shouldExpandItem item: Any) -> Bool {
+    defer { saveCurrentExpandedState() }
+    return true
+  }
+
+  func outlineView(_ outlineView: NSOutlineView, shouldCollapseItem item: Any) -> Bool {
+    defer { saveCurrentExpandedState() }
+    return true
+  }
+
+  // MARK: Drag & Drop reordering
+  func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any)
+    -> NSPasteboardWriting?
+  {
+    guard let node = item as? EditorNode else { return nil }
+    let pb = NSPasteboardItem()
+    pb.setString(node.id.uuidString, forType: dragType)
+    return pb
+  }
+
+  func outlineView(
+    _ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?,
+    proposedChildIndex index: Int
+  ) -> NSDragOperation {
+    if info.draggingPasteboard.canReadObject(
+      forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+    {
+      return .copy
+    }
+    return .move
+  }
+
+  func outlineView(
+    _ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex: Int
+  ) -> Bool {
+    if let urls = info.draggingPasteboard.readObjects(
+      forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty
+    {
+      return handleFileDrop(urls: urls, item: item, childIndex: childIndex)
+    }
+
+    guard let str = info.draggingPasteboard.string(forType: dragType),
+      let dragged = findNode(by: str)
+    else { return false }
+
+    let (targetParent, insertIndex) = normalizeDropTarget(item: item, childIndex: childIndex)
+    let snapshotIDs = collectExpandedIDs()
+
+    guard let oldParent = dragged.parent,
+      let oldIndex = oldParent.children.firstIndex(where: { $0 === dragged })
+    else { return false }
+
+    var ancestor: EditorNode? = targetParent
+    while let a = ancestor {
+      if a === dragged { return false }
+      ancestor = a.parent
+    }
+    oldParent.children.remove(at: oldIndex)
+
+    var finalIndex = insertIndex
+    if oldParent === targetParent && oldIndex < insertIndex { finalIndex -= 1 }
+
+    dragged.parent = targetParent
+    finalIndex = max(0, min(targetParent.children.count, finalIndex))
+    targetParent.children.insert(dragged, at: finalIndex)
+
+    finalizeDropOperation(restoringExpansion: snapshotIDs)
+    return true
+  }
+
+  private func handleFileDrop(urls: [URL], item: Any?, childIndex: Int) -> Bool {
+    let (targetParent, insertIndex) = normalizeDropTarget(item: item, childIndex: childIndex)
+    let snapshotIDs = collectExpandedIDs()
+
+    for (offset, url) in urls.enumerated() {
+      let action = Action.createFrom(url: url)
+      let node = EditorNode.action(action, parent: targetParent)
+      let idx = max(0, min(targetParent.children.count, insertIndex + offset))
+      targetParent.children.insert(node, at: idx)
+    }
+
+    finalizeDropOperation(restoringExpansion: snapshotIDs)
+    return true
+  }
+
+  private func normalizeDropTarget(item: Any?, childIndex: Int) -> (parent: EditorNode, index: Int)
+  {
+    var targetParent: EditorNode
+    var insertIndex = childIndex
+
+    if let target = item as? EditorNode {
+      if target.isGroup {
+        targetParent = target
+        if insertIndex == NSOutlineViewDropOnItemIndex { insertIndex = targetParent.children.count }
+      } else {
+        targetParent = target.parent ?? rootNode
+        if insertIndex == NSOutlineViewDropOnItemIndex {
+          insertIndex =
+            (targetParent.children.firstIndex(where: { $0 === target })
+              ?? targetParent.children.count) + 1
+        }
+      }
+    } else {
+      targetParent = rootNode
+      if insertIndex == NSOutlineViewDropOnItemIndex { insertIndex = targetParent.children.count }
+    }
+
+    return (targetParent, insertIndex)
+  }
+
+  private func finalizeDropOperation(restoringExpansion snapshotIDs: Set<UUID>) {
+    outline.reloadData()
+    restoreExpandedByIDs(snapshotIDs)
+    saveCurrentExpandedState()
+    propagateRootChange()
+  }
+
+  private func findNode(by idString: String) -> EditorNode? {
+    func walk(_ node: EditorNode) -> EditorNode? {
+      if node.id.uuidString == idString { return node }
+      for child in node.children { if let f = walk(child) { return f } }
+      return nil
+    }
+    return walk(rootNode)
+  }
+
+  // MARK: Sort A→Z
+  private func sortAll() {
+    let expansionIDs = collectExpandedIDs()
+
+    func sortRec(_ node: EditorNode) {
+      for child in node.children { sortRec(child) }
+      node.children.sort(by: { a, b in
+        let ka = keyString(for: a)
+        let kb = keyString(for: b)
+        if ka.isEmpty != kb.isEmpty { return !ka.isEmpty }
+        return ka.localizedCaseInsensitiveCompare(kb) == .orderedAscending
+      })
+    }
+    sortRec(rootNode)
+    outline.reloadData()
+    restoreExpandedByIDs(expansionIDs)
+    saveCurrentExpandedState()
+    propagateRootChange()
+  }
+
+  private func keyString(for node: EditorNode) -> String {
+    switch node.kind {
+    case .action(let a): return a.key ?? ""
+    case .group(let g): return g.key ?? ""
+    }
+  }
+
+}
+
+// MARK: - Action Cell View
+
+class ActionCellView: NSTableCellView, SymbolSheetHost {
+  private enum Layout {
+    static let keyWidth: CGFloat = 28
+    static let typeWidth: CGFloat = 110
+    static let chooserWidth: CGFloat = 70
+    static let valueWidth: CGFloat = 360
+    static let labelWidth: CGFloat = 160
+    static let iconButtonWidth: CGFloat = 28
+    static let iconSize: CGFloat = 24
+  }
+
+  private var keyButton = NSButton()
+  private var typePopup = NSPopUpButton()
+  private var iconButton = NSButton()
+  private var valueStack = NSStackView()
+  private var labelButton = NSButton()
+  private var openWithBtn = NSButton()
+  private var argsBtn = NSButton()
+  private var moreBtn = NSButton()
+
+  private var onChange: ((EditorPayload) -> Void)?
+  private var onDelete: (() -> Void)?
+  private var onDuplicate: (() -> Void)?
+  private var onBulkDelete: (() -> Void)?
+  private var onBulkSetOpenWith: (() -> Void)?
+  private var onBulkSetAppIcon: (() -> Void)?
+  private var onBulkSetSymbol: ((String) -> Void)?
+  private var onBulkClearIcon: (() -> Void)?
+  private var getSelectedNodes: (() -> [EditorNode])?
+  private var node: EditorNode?
+  private var currentValidationError: ValidationErrorType?
+  var symbolWindow: NSWindow?
+  weak var symbolParent: NSWindow?
+  private var keyMonitor: Any?
+
+  convenience init(identifier: NSUserInterfaceItemIdentifier) {
+    self.init(frame: .zero)
+    self.identifier = identifier
+    setup()
+  }
+
+  private func setup() {
+    wantsLayer = true
+
+    let container = NSStackView()
+    container.orientation = .horizontal
+    container.spacing = 8
+    container.translatesAutoresizingMaskIntoConstraints = false
+
+    keyButton.bezelStyle = .rounded
+    keyButton.controlSize = .regular
+    keyButton.widthAnchor.constraint(equalToConstant: Layout.keyWidth).isActive = true
+    keyButton.wantsLayer = true
+    typePopup.addItems(withTitles: ["Application", "URL", "Command", "Folder", "File", "Script"])
+    typePopup.controlSize = .regular
+    typePopup.widthAnchor.constraint(equalToConstant: Layout.typeWidth).isActive = true
+    valueStack.orientation = .horizontal
+    valueStack.spacing = 6
+    labelButton.bezelStyle = .rounded
+    labelButton.controlSize = .regular
+    do {
+      let minConstraint = labelButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 60)
+      minConstraint.priority = .required
+      minConstraint.isActive = true
+    }
+    moreBtn.bezelStyle = .rounded
+    moreBtn.controlSize = .regular
+    moreBtn.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil)
+    moreBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+    iconButton.bezelStyle = .rounded
+    iconButton.controlSize = .regular
+    iconButton.imagePosition = .imageOnly
+    iconButton.imageScaling = .scaleProportionallyDown
+    iconButton.widthAnchor.constraint(equalToConstant: Layout.iconButtonWidth).isActive = true
+    openWithBtn.bezelStyle = .rounded
+    openWithBtn.controlSize = .regular
+    openWithBtn.imagePosition = .imageOnly
+    openWithBtn.imageScaling = .scaleProportionallyDown
+    openWithBtn.widthAnchor.constraint(equalToConstant: Layout.iconButtonWidth).isActive = true
+    openWithBtn.isHidden = true
+    argsBtn.title = "Args"
+    argsBtn.bezelStyle = .rounded
+    argsBtn.controlSize = .regular
+    argsBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 50).isActive = true
+    argsBtn.isHidden = true
+
+    for view in [keyButton, typePopup, iconButton, labelButton, openWithBtn, argsBtn, moreBtn] {
+      view.makeRigid()
+    }
+
+    valueStack.makeFlex()
+
+    for view in [
+      keyButton, typePopup, iconButton, valueStack, labelButton, openWithBtn, argsBtn, moreBtn,
+    ] {
+      container.addArrangedSubview(view)
+    }
+    addSubview(container)
+    NSLayoutConstraint.activate([
+      container.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      container.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+      container.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+      container.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+    ])
+
+    keyButton.targetClosure { [weak self] in self?.beginKeyCapture() }
+    typePopup.targetClosure { [weak self] in self?.propagate() }
+    iconButton.targetClosure { [weak self] in self?.showIconMenu(anchor: self?.iconButton) }
+    labelButton.targetClosure { [weak self] in
+      guard let self else { return }
+      self.promptText(title: "Label", initial: self.currentAction()?.label ?? "") { text in
+        guard var a = self.currentAction() else { return }
+        a.label = text.isEmpty ? nil : text
+        self.onChange?(.action(a))
+        self.updateButtons(for: a)
+      }
+    }
+    moreBtn.targetClosure { [weak self] in self?.showMoreMenu(anchor: self?.moreBtn) }
+    openWithBtn.targetClosure { [weak self] in self?.showOpenWithMenu(anchor: self?.openWithBtn) }
+    argsBtn.targetClosure { [weak self] in self?.showArgumentsEditor() }
+  }
+
+  func configure(
+    node: EditorNode, validationError: ValidationErrorType? = nil,
+    onChange: @escaping (EditorPayload) -> Void, onDelete: @escaping () -> Void,
+    onDuplicate: @escaping () -> Void,
+    getSelectedNodes: @escaping () -> [EditorNode],
+    onBulkDelete: @escaping () -> Void,
+    onBulkSetOpenWith: @escaping () -> Void,
+    onBulkSetAppIcon: @escaping () -> Void,
+    onBulkSetSymbol: @escaping (String) -> Void,
+    onBulkClearIcon: @escaping () -> Void
+  ) {
+    self.node = node
+    self.currentValidationError = validationError
+    self.onChange = onChange
+    self.onDelete = onDelete
+    self.onDuplicate = onDuplicate
+    self.getSelectedNodes = getSelectedNodes
+    self.onBulkDelete = onBulkDelete
+    self.onBulkSetOpenWith = onBulkSetOpenWith
+    self.onBulkSetAppIcon = onBulkSetAppIcon
+    self.onBulkSetSymbol = onBulkSetSymbol
+    self.onBulkClearIcon = onBulkClearIcon
+    guard case .action(let action) = node.kind else { return }
+
+    updateButtons(for: action)
+    typePopup.selectItem(at: Self.index(for: action.type))
+    rebuildValue(for: action)
+    updateIcon(for: action)
+    updateOpenWithIcon(for: action)
+    updateArgsButton(for: action)
+    updateValidationStyle(validationError)
+  }
+
+  func applyValidation(_ error: ValidationErrorType?) {
+    currentValidationError = error
+    updateValidationStyle(error)
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    (sender.sheetParent ?? symbolParent)?.endSheet(sender)
+    symbolWindow = nil
+    symbolParent = nil
+    return true
+  }
+
+  private func showMoreMenu(anchor: NSView?) {
+    let selectedNodes = getSelectedNodes?() ?? []
+    let openWithCount = selectedNodes.filter { node in
+      guard case .action(let action) = node.kind else { return false }
+      return action.type == .folder || action.type == .file || action.type == .url
+    }.count
+
+    let action = currentAction()
+    let supportsOpenWith = action?.type == .folder || action?.type == .url || action?.type == .file
+
+    ConfigEditorUI.presentContextualMenu(
+      anchor: anchor,
+      selectedCount: selectedNodes.count,
+      openWithCount: openWithCount,
+      onDuplicate: { self.onDuplicate?() },
+      onDelete: { self.onDelete?() },
+      onSetOpenWith: supportsOpenWith ? { self.handlePickOpenWithApp() } : nil,
+      onClearOpenWith: supportsOpenWith && action?.openWith != nil
+        ? { self.handleClearOpenWith() } : nil,
+      onBulkDelete: { self.onBulkDelete?() },
+      onBulkSetOpenWith: { self.onBulkSetOpenWith?() },
+      onBulkSetAppIcon: { self.onBulkSetAppIcon?() },
+      onBulkSetSymbol: { [weak self] in self?.showBulkSymbolPicker() },
+      onBulkClearIcon: { self.onBulkClearIcon?() }
+    )
+  }
+
+  private func showBulkSymbolPicker() {
+    guard let anchor = moreBtn as NSView? else { return }
+    presentSymbolPickerSheet(anchor: anchor, initial: nil, host: self) { [weak self] picked in
+      guard let self, let symbol = picked, !symbol.isEmpty else { return }
+      self.onBulkSetSymbol?(symbol)
+    }
+  }
+
+  private func updateButtons(for action: Action) {
+    keyButton.title =
+      (action.key?.isEmpty ?? true)
+      ? "Key" : (KeyMaps.glyph(for: action.key ?? "") ?? action.key ?? "Key")
+    let isPlaceholder = (action.label?.isEmpty ?? true)
+    ConfigEditorUI.setButtonTitle(
+      labelButton,
+      text: isPlaceholder ? "Label" : (action.label ?? "Label"),
+      placeholder: isPlaceholder)
+  }
+
+  private func updateValidationStyle(_ error: ValidationErrorType?) {
+    updateRowBackground(error)
+    guard keyMonitor == nil else { return }
+
+    if error != nil {
+      keyButton.layer?.borderColor = NSColor.systemRed.cgColor
+      keyButton.layer?.borderWidth = 1.0
+      keyButton.layer?.cornerRadius = 4.0
+    } else {
+      keyButton.layer?.borderColor = NSColor.clear.cgColor
+      keyButton.layer?.borderWidth = 0.0
+    }
+  }
+
+  private func updateRowBackground(_ error: ValidationErrorType?) {
+    let color: NSColor? = error != nil ? NSColor.systemRed.withAlphaComponent(0.08) : nil
+    layer?.backgroundColor = color?.cgColor
+  }
+
+  private func rebuildValue(for action: Action) {
+    while let v = valueStack.arrangedSubviews.first { v.removeFromSuperview() }
+    let descriptor = ValueDescriptor.forAction(action)
+    switch descriptor.kind {
+    case .picker(let picker):
+      let choose = Self.chooseButton(
+        title: picker.buttonTitle,
+        chooseDir: picker.chooseDirectories,
+        allowedTypes: picker.allowedTypes,
+        width: Layout.chooserWidth
+      ) { [weak self] url in
+        guard var a = self?.currentAction() else { return }
+        a.value = url.path
+        self?.onChange?(.action(a))
+        self?.rebuildValue(for: a)
+        self?.updateIcon(for: a)
+      }
+      let label = Self.valueLabel(text: descriptor.display)
+      for v in [choose, label] { valueStack.addArrangedSubview(v) }
+    case .prompt(let promptTitle, let hint):
+      let edit = Self.editButton(width: Layout.chooserWidth)
+      edit.targetClosure { [weak self] in
+        self?.promptText(title: promptTitle, initial: action.value, hint: hint) { text in
+          guard var a = self?.currentAction() else { return }
+          a.value = text
+          self?.onChange?(.action(a))
+          self?.rebuildValue(for: a)
+          self?.updateIcon(for: a)
+        }
+      }
+      let preview = Self.valueLabel(text: descriptor.display)
+      for v in [edit, preview] { valueStack.addArrangedSubview(v) }
+    }
+  }
+
+  private func propagate() {
+    guard let action = currentAction() else { return }
+    onChange?(.action(action))
+    rebuildValue(for: action)
+    updateIcon(for: action)
+    updateArgsButton(for: action)
+  }
+
+  private struct ValueDescriptor {
+    struct PickerConfig {
+      let buttonTitle: String
+      let chooseDirectories: Bool
+      let allowedTypes: [UTType]?
+    }
+    enum Kind {
+      case picker(PickerConfig)
+      case prompt(String, hint: String? = nil)
+    }
+
+    let kind: Kind
+    let display: String
+
+    static func forAction(_ action: Action) -> ValueDescriptor {
+      switch action.type {
+      case .application:
+        return ValueDescriptor(
+          kind: .picker(
+            PickerConfig(
+              buttonTitle: "Choose…", chooseDirectories: false,
+              allowedTypes: [.application, .applicationBundle])), display: action.value)
+      case .folder:
+        return ValueDescriptor(
+          kind: .picker(
+            PickerConfig(buttonTitle: "Choose…", chooseDirectories: true, allowedTypes: nil)),
+          display: action.value)
+      case .file:
+        return ValueDescriptor(
+          kind: .picker(
+            PickerConfig(buttonTitle: "Choose…", chooseDirectories: false, allowedTypes: nil)),
+          display: action.value)
+      case .script:
+        return ValueDescriptor(
+          kind: .picker(
+            PickerConfig(
+              buttonTitle: "Choose…", chooseDirectories: false,
+              allowedTypes: [.shellScript, .script])), display: action.value)
+      case .command:
+        return ValueDescriptor(kind: .prompt("Command"), display: action.value)
+      case .url:
+        return ValueDescriptor(
+          kind: .prompt("URL", hint: "Tip: Add Args to use $1, $2... placeholders"),
+          display: action.value)
+      default:
+        return ValueDescriptor(kind: .prompt("Value"), display: action.value)
+      }
+    }
+  }
+
+  private static func valueLabel(text: String) -> NSTextField {
+    let label = NSTextField(labelWithString: text)
+    label.lineBreakMode = .byTruncatingMiddle
+    label.controlSize = .regular
+    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    let constraint = label.widthAnchor.constraint(lessThanOrEqualToConstant: Layout.valueWidth)
+    constraint.priority = .defaultHigh
+    constraint.isActive = true
+    return label
+  }
+
+  private static func editButton(width: CGFloat) -> NSButton {
+    let button = NSButton(title: "Edit…", target: nil, action: nil)
+    button.controlSize = .regular
+    button.bezelStyle = .rounded
+    button.widthAnchor.constraint(equalToConstant: width).isActive = true
+    return button
+  }
+
+  private func currentAction() -> Action? {
+    guard case .action(var a) = node?.kind else { return nil }
+    let keyTitle = keyButton.title
+    a.key = (keyTitle == "Key" || keyTitle.isEmpty) ? nil : keyTitle
+    a.type = Self.type(for: typePopup.indexOfSelectedItem)
+    let labelTitle = labelButton.title
+    a.label = (labelTitle == "Label" || labelTitle.isEmpty) ? nil : labelTitle
+    return a
+  }
+
+  private static func chooseButton(
+    title: String, chooseDir: Bool, allowedTypes: [UTType]?, width: CGFloat,
+    picked: @escaping (URL) -> Void
+  ) -> NSButton {
+    let b = NSButton(title: title, target: nil, action: nil)
+    b.controlSize = .regular
+    b.bezelStyle = .rounded
+    b.widthAnchor.constraint(equalToConstant: width).isActive = true
+    b.targetClosure {
+      let panel = NSOpenPanel()
+      panel.allowsMultipleSelection = false
+      let allowsAppBundles = allowsAppBundles(allowedTypes)
+      panel.treatsFilePackagesAsDirectories = false
+      panel.canChooseDirectories = chooseDir || allowsAppBundles
+      panel.canChooseFiles = !chooseDir || allowsAppBundles
+      if let types = allowedTypes { panel.allowedContentTypes = types }
+      panel.directoryURL =
+        allowsAppBundles
+        ? URL(fileURLWithPath: "/Applications")
+        : FileManager.default.homeDirectoryForCurrentUser
+      if panel.runModal() == .OK, let url = panel.url { picked(url) }
+    }
+    return b
+  }
+
+  private static func allowsAppBundles(_ types: [UTType]?) -> Bool {
+    guard let types else { return false }
+    return types.contains { $0 == .application || $0 == .applicationBundle }
+  }
+
+  private static func index(for type: Type) -> Int {
+    switch type {
+    case .application: return 0
+    case .url: return 1
+    case .command: return 2
+    case .folder: return 3
+    case .file: return 4
+    case .script: return 5
+    default: return 0
+    }
+  }
+
+  private static func type(for idx: Int) -> Type {
+    [Type.application, .url, .command, .folder, .file, .script][max(0, min(5, idx))]
+  }
+
+  private func promptText(
+    title: String, initial: String, hint: String? = nil, onOK: @escaping (String) -> Void
+  ) {
+    let alert = NSAlert()
+    alert.messageText = title
+    alert.addButton(withTitle: "OK")
+    alert.addButton(withTitle: "Cancel")
+    let field = NSTextField(string: initial)
+
+    if let hint = hint {
+      let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 44))
+      field.frame = NSRect(x: 0, y: 18, width: 300, height: 22)
+      container.addSubview(field)
+      let hintLabel = NSTextField(labelWithString: hint)
+      hintLabel.font = NSFont.systemFont(ofSize: 11)
+      hintLabel.textColor = .secondaryLabelColor
+      hintLabel.frame = NSRect(x: 0, y: 0, width: 300, height: 14)
+      container.addSubview(hintLabel)
+      alert.accessoryView = container
+    } else {
+      field.frame = NSRect(x: 0, y: 0, width: 260, height: 22)
+      alert.accessoryView = field
+    }
+
+    alert.window.initialFirstResponder = field
+    field.selectText(nil)
+    if alert.runModal() == .alertFirstButtonReturn { onOK(field.stringValue) }
+  }
+
+  private func beginKeyCapture() {
+    guard keyMonitor == nil else { return }
+    keyButton.title = ""
+    keyButton.contentTintColor = NSColor.white
+    keyButton.bezelColor = NSColor.systemBlue
+
+    keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self = self else { return event }
+      let handled = KeyCapture.handle(
+        event: event,
+        onSet: { self.endKeyCapture(set: $0) },
+        onCancel: { self.endKeyCapture(set: nil) },
+        onClear: { self.endKeyCapture(set: nil) }
+      )
+      return handled ? nil : event
+    }
+  }
+
+  private func endKeyCapture(set char: String?) {
+    if let monitor = keyMonitor {
+      NSEvent.removeMonitor(monitor)
+      keyMonitor = nil
+    }
+
+    keyButton.contentTintColor = nil
+    keyButton.bezelColor = nil
+
+    guard var a = currentAction() else {
+      keyButton.title = "Key"
+      return
+    }
+    let normalized = char?.isEmpty == true ? nil : char
+    a.key = normalized
+    onChange?(.action(a))
+    updateButtons(for: a)
+    updateValidationStyle(currentValidationError)
+  }
+
+  private func showIconMenu(anchor: NSView?) {
+    ConfigEditorUI.presentIconMenu(
+      anchor: anchor,
+      onPickAppIcon: { self.handlePickAppIcon() },
+      onPickSymbol: { self.handlePickSymbol() },
+      onClear: { self.handleClearIcon() }
+    )
+  }
+
+  @objc private func handlePickAppIcon() {
+    guard var a = currentAction() else { return }
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.applicationBundle, .application]
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.directoryURL = URL(fileURLWithPath: "/Applications")
+    if panel.runModal() == .OK {
+      DispatchQueue.main.async {
+        a.iconPath = panel.url?.path
+        self.onChange?(.action(a))
+        self.updateIcon(for: a)
+      }
+    }
+  }
+
+  @objc private func handlePickSymbol() {
+    guard let anchor = iconButton as NSView? else { return }
+    presentSymbolPickerSheet(anchor: anchor, initial: currentAction()?.iconPath, host: self) {
+      [weak self] picked in
+      guard let self, var a = self.currentAction() else { return }
+      a.iconPath = picked?.isEmpty == true ? nil : picked
+      self.onChange?(.action(a))
+      self.updateIcon(for: a)
+    }
+  }
+
+  @objc private func handleClearIcon() {
+    guard var a = currentAction() else { return }
+    DispatchQueue.main.async {
+      a.iconPath = nil
+      self.onChange?(.action(a))
+      self.updateIcon(for: a)
+    }
+  }
+
+  private func updateIcon(for action: Action) {
+    iconButton.image = action.resolvedIcon()
+  }
+
+  private func handlePickOpenWithApp() {
+    guard var a = currentAction() else { return }
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.applicationBundle, .application]
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.directoryURL = URL(fileURLWithPath: "/Applications")
+    panel.message = "Choose an application to open this item with"
+    if panel.runModal() == .OK {
+      a.openWith = panel.url?.path
+      self.onChange?(.action(a))
+      self.updateOpenWithIcon(for: a)
+    }
+  }
+
+  private func handleClearOpenWith() {
+    guard var a = currentAction() else { return }
+    a.openWith = nil
+    self.onChange?(.action(a))
+    self.updateOpenWithIcon(for: a)
+  }
+
+  private func showOpenWithMenu(anchor: NSView?) {
+    guard let anchor else { return }
+    let menu = NSMenu()
+    menu.addItem(
+      withTitle: "Change Open With App…", action: #selector(openWithMenuPickApp), keyEquivalent: ""
+    )
+    menu.addItem(
+      withTitle: "Clear Open With", action: #selector(openWithMenuClear), keyEquivalent: "")
+    for item in menu.items { item.target = self }
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height), in: anchor)
+  }
+
+  @objc private func openWithMenuPickApp() { handlePickOpenWithApp() }
+  @objc private func openWithMenuClear() { handleClearOpenWith() }
+
+  private func updateOpenWithIcon(for action: Action) {
+    if let openWithPath = action.openWith, !openWithPath.isEmpty {
+      openWithBtn.isHidden = false
+      openWithBtn.image = NSWorkspace.shared.icon(forFile: openWithPath)
+      openWithBtn.toolTip = "Opens with: \((openWithPath as NSString).lastPathComponent)"
+    } else {
+      openWithBtn.isHidden = true
+      openWithBtn.image = nil
+      openWithBtn.toolTip = nil
+    }
+  }
+
+  private func updateArgsButton(for action: Action) {
+    argsBtn.isHidden = action.type != .script && action.type != .command && action.type != .url
+
+    if let args = action.arguments, !args.isEmpty {
+      argsBtn.title = "Args (\(args.count))"
+    } else {
+      argsBtn.title = "Args"
+    }
+  }
+
+  private func showArgumentsEditor() {
+    guard var action = currentAction() else { return }
+
+    let alert = NSAlert()
+    alert.messageText = "Edit Optional Arguments"
+    alert.informativeText = "Enter arguments (one per line).\nFormat: name | default value"
+    alert.addButton(withTitle: "Save")
+    alert.addButton(withTitle: "Cancel")
+
+    let containerHeight: CGFloat = 150
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: 350, height: containerHeight))
+
+    let scrollView = NSScrollView(frame: NSRect(x: 0, y: 26, width: 350, height: 120))
+    scrollView.hasVerticalScroller = true
+    scrollView.borderType = .bezelBorder
+
+    let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 350, height: 120))
+    textView.isEditable = true
+    textView.isRichText = false
+    textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    textView.autoresizingMask = [.width, .height]
+
+    if let args = action.arguments {
+      let lines = args.map { arg in
+        if let defaultValue = arg.defaultValue, !defaultValue.isEmpty {
+          return "\(arg.name) | \(defaultValue)"
+        }
+        return arg.name
+      }
+      textView.string = lines.joined(separator: "\n")
+    }
+
+    scrollView.documentView = textView
+    container.addSubview(scrollView)
+
+    let hint = NSTextField(
+      labelWithString: "To use arguments in your command or script, reference $1, $2, $3, etc.")
+    hint.font = NSFont.systemFont(ofSize: 11)
+    hint.textColor = .secondaryLabelColor
+    hint.frame = NSRect(x: 0, y: 4, width: 350, height: 16)
+    container.addSubview(hint)
+
+    alert.accessoryView = container
+    alert.window.initialFirstResponder = textView
+
+    if alert.runModal() == .alertFirstButtonReturn {
+      let lines = textView.string.components(separatedBy: "\n")
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }
+
+      var newArgs: [ScriptArgument] = []
+      for line in lines {
+        let parts = line.components(separatedBy: "|").map {
+          $0.trimmingCharacters(in: .whitespaces)
+        }
+        let name = parts[0]
+        let defaultValue = parts.count > 1 ? parts[1] : nil
+        newArgs.append(ScriptArgument(name: name, defaultValue: defaultValue))
+      }
+
+      action.arguments = newArgs.isEmpty ? nil : newArgs
+      onChange?(.action(action))
+      updateArgsButton(for: action)
+    }
+  }
+}
+
+// MARK: - Group Cell View
+
+class GroupCellView: NSTableCellView, SymbolSheetHost {
+  private enum Layout {
+    static let keyWidth: CGFloat = 28
+    static let labelWidth: CGFloat = 160
+    static let iconButtonWidth: CGFloat = 28
+    static let globalShortcutWidth: CGFloat = 120
+  }
+
+  private var keyButton = NSButton()
+  private var iconButton = NSButton()
+  private var labelButton = NSButton()
+  private var globalShortcutView: NSView?
+  private var addActionBtn = NSButton()
+  private var addGroupBtn = NSButton()
+  private var moreBtn = NSButton()
+
+  private var node: EditorNode?
+  private var onChange: ((EditorPayload) -> Void)?
+  private var onDelete: (() -> Void)?
+  private var onDuplicate: (() -> Void)?
+  private var onBulkDelete: (() -> Void)?
+  private var onBulkSetOpenWith: (() -> Void)?
+  private var onBulkSetAppIcon: (() -> Void)?
+  private var onBulkSetSymbol: ((String) -> Void)?
+  private var onBulkClearIcon: (() -> Void)?
+  private var getSelectedNodes: (() -> [EditorNode])?
+  private var currentValidationError: ValidationErrorType?
+  private var onAddAction: (() -> Void)?
+  private var onAddGroup: (() -> Void)?
+  var symbolWindow: NSWindow?
+  weak var symbolParent: NSWindow?
+  private var keyMonitor: Any?
+
+  convenience init(identifier: NSUserInterfaceItemIdentifier) {
+    self.init(frame: .zero)
+    self.identifier = identifier
+    setup()
+  }
+
+  private func setup() {
+    let container = NSStackView()
+    container.orientation = .horizontal
+    container.spacing = 8
+    container.translatesAutoresizingMaskIntoConstraints = false
+    keyButton.bezelStyle = .rounded
+    keyButton.controlSize = .regular
+    keyButton.widthAnchor.constraint(equalToConstant: Layout.keyWidth).isActive = true
+    keyButton.wantsLayer = true
+    iconButton.bezelStyle = .rounded
+    iconButton.controlSize = .regular
+    iconButton.imagePosition = .imageOnly
+    iconButton.imageScaling = .scaleProportionallyDown
+    iconButton.widthAnchor.constraint(equalToConstant: Layout.iconButtonWidth).isActive = true
+    labelButton.bezelStyle = .rounded
+    labelButton.controlSize = .regular
+
+    addActionBtn.title = "+ Action"
+    addActionBtn.bezelStyle = .rounded
+    addActionBtn.controlSize = .regular
+    addActionBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 80).isActive = true
+    addGroupBtn.title = "+ Group"
+    addGroupBtn.bezelStyle = .rounded
+    addGroupBtn.controlSize = .regular
+    addGroupBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 80).isActive = true
+    moreBtn.bezelStyle = .rounded
+    moreBtn.controlSize = .regular
+    moreBtn.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil)
+    moreBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+
+    let spacer2 = NSView()
+
+    let globalShortcutContainer = NSView()
+    globalShortcutContainer.widthAnchor.constraint(equalToConstant: Layout.globalShortcutWidth)
+      .isActive = true
+    globalShortcutView = globalShortcutContainer
+
+    for view in [
+      keyButton, iconButton, addActionBtn, addGroupBtn, labelButton, moreBtn,
+      globalShortcutContainer,
+    ] {
+      view.makeRigid()
+    }
+
+    spacer2.makeFlex()
+
+    for v in [keyButton, iconButton] {
+      container.addArrangedSubview(v)
+    }
+    container.addArrangedSubview(globalShortcutContainer)
+
+    for v in [spacer2, addActionBtn, addGroupBtn, labelButton, moreBtn] {
+      container.addArrangedSubview(v)
+    }
+    addSubview(container)
+    NSLayoutConstraint.activate([
+      container.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      container.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+      container.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+      container.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+    ])
+
+    keyButton.targetClosure { [weak self] in self?.beginKeyCapture() }
+    iconButton.targetClosure { [weak self] in self?.showIconMenu(anchor: self?.iconButton) }
+    labelButton.targetClosure { [weak self] in
+      self?.prompt(title: "Label", initial: self?.currentGroup()?.label ?? "") { text in
+        guard var g = self?.currentGroup() else { return }
+        g.label = text.isEmpty ? nil : text
+        self?.onChange?(.group(g))
+        self?.updateButtons(for: g)
+      }
+    }
+    addActionBtn.targetClosure { [weak self] in self?.onAddAction?() }
+    addGroupBtn.targetClosure { [weak self] in self?.onAddGroup?() }
+    moreBtn.targetClosure { [weak self] in self?.showMoreMenu(anchor: self?.moreBtn) }
+  }
+
+  func configure(
+    node: EditorNode, validationError: ValidationErrorType? = nil,
+    onChange: @escaping (EditorPayload) -> Void, onDelete: @escaping () -> Void,
+    onDuplicate: @escaping () -> Void, onAddAction: @escaping () -> Void,
+    onAddGroup: @escaping () -> Void,
+    getSelectedNodes: @escaping () -> [EditorNode],
+    onBulkDelete: @escaping () -> Void,
+    onBulkSetOpenWith: @escaping () -> Void,
+    onBulkSetAppIcon: @escaping () -> Void,
+    onBulkSetSymbol: @escaping (String) -> Void,
+    onBulkClearIcon: @escaping () -> Void
+  ) {
+    self.node = node
+    self.currentValidationError = validationError
+    self.onChange = onChange
+    self.onDelete = onDelete
+    self.onDuplicate = onDuplicate
+    self.onAddAction = onAddAction
+    self.onAddGroup = onAddGroup
+    self.getSelectedNodes = getSelectedNodes
+    self.onBulkDelete = onBulkDelete
+    self.onBulkSetOpenWith = onBulkSetOpenWith
+    self.onBulkSetAppIcon = onBulkSetAppIcon
+    self.onBulkSetSymbol = onBulkSetSymbol
+    self.onBulkClearIcon = onBulkClearIcon
+    guard case .group(let group) = node.kind else { return }
+    updateButtons(for: group)
+    updateIcon(for: group)
+    updateValidationStyle(validationError)
+  }
+
+  func applyValidation(_ error: ValidationErrorType?) {
+    currentValidationError = error
+    updateValidationStyle(error)
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    (sender.sheetParent ?? symbolParent)?.endSheet(sender)
+    symbolWindow = nil
+    symbolParent = nil
+    return true
+  }
+
+  private func updateButtons(for group: Group) {
+    keyButton.title =
+      (group.key?.isEmpty ?? true)
+      ? "Group Key" : (KeyMaps.glyph(for: group.key ?? "") ?? group.key ?? "Group Key")
+    let isPlaceholder = (group.label?.isEmpty ?? true)
+    ConfigEditorUI.setButtonTitle(
+      labelButton,
+      text: isPlaceholder ? "Label" : (group.label ?? "Label"),
+      placeholder: isPlaceholder)
+    updateGlobalShortcutView(for: group)
+  }
+
+  private func updateValidationStyle(_ error: ValidationErrorType?) {
+    updateRowBackground(error)
+    guard keyMonitor == nil else { return }
+
+    if error != nil {
+      keyButton.layer?.borderColor = NSColor.systemRed.cgColor
+      keyButton.layer?.borderWidth = 1.0
+      keyButton.layer?.cornerRadius = 4.0
+    } else {
+      keyButton.layer?.borderColor = NSColor.clear.cgColor
+      keyButton.layer?.borderWidth = 0.0
+    }
+  }
+
+  private func updateRowBackground(_ error: ValidationErrorType?) {
+    let color: NSColor? = error != nil ? NSColor.systemRed.withAlphaComponent(0.08) : nil
+    layer?.backgroundColor = color?.cgColor
+  }
+
+  private func updateGlobalShortcutView(for group: Group) {
+    guard let container = globalShortcutView else { return }
+    container.subviews.removeAll()
+
+    let isFirstLevel = node?.parent?.parent == nil
+    let hasValidKey = group.key != nil && !group.key!.isEmpty
+
+    if isFirstLevel && hasValidKey, let key = group.key {
+      let recorder = KeyboardShortcuts.RecorderCocoa(for: KeyboardShortcuts.Name("group-\(key)")) {
+        _ in
+        let shortcutName = KeyboardShortcuts.Name("group-\(key)")
+        if KeyboardShortcuts.getShortcut(for: shortcutName) != nil {
+          Defaults[.groupShortcuts].insert(key)
+        } else {
+          Defaults[.groupShortcuts].remove(key)
+        }
+
+        // Notify that shortcuts changed
+        Events.send(.shortcutsChanged)
+      }
+      recorder.translatesAutoresizingMaskIntoConstraints = false
+      container.addSubview(recorder)
+      NSLayoutConstraint.activate([
+        recorder.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+        recorder.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        recorder.topAnchor.constraint(equalTo: container.topAnchor),
+        recorder.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+      ])
+    }
+  }
+
+  private func currentGroup() -> Group? {
+    if case .group(let g) = node?.kind { return g } else { return nil }
+  }
+
+  private func prompt(title: String, initial: String?, onOK: @escaping (String) -> Void) {
+    let alert = NSAlert()
+    alert.messageText = title
+    alert.addButton(withTitle: "OK")
+    alert.addButton(withTitle: "Cancel")
+    let field = NSTextField(string: initial ?? "")
+    field.frame = NSRect(x: 0, y: 0, width: 260, height: 22)
+    alert.accessoryView = field
+    alert.window.initialFirstResponder = field
+    field.selectText(nil)
+    if alert.runModal() == .alertFirstButtonReturn { onOK(field.stringValue) }
+  }
+
+  private func beginKeyCapture() {
+    guard keyMonitor == nil else { return }
+    keyButton.title = ""
+    keyButton.contentTintColor = NSColor.white
+    keyButton.bezelColor = NSColor.systemBlue
+
+    keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self = self else { return event }
+      let handled = KeyCapture.handle(
+        event: event,
+        onSet: { self.endKeyCapture(set: $0) },
+        onCancel: { self.endKeyCapture(set: nil) },
+        onClear: { self.endKeyCapture(set: nil) }
+      )
+      return handled ? nil : event
+    }
+  }
+
+  private func endKeyCapture(set char: String?) {
+    if let monitor = keyMonitor {
+      NSEvent.removeMonitor(monitor)
+      keyMonitor = nil
+    }
+
+    keyButton.contentTintColor = nil
+    keyButton.bezelColor = nil
+
+    guard var g = currentGroup() else {
+      keyButton.title = "Group Key"
+      return
+    }
+
+    let normalized = char?.isEmpty == true ? nil : char
+
+    if let oldKey = g.key, !oldKey.isEmpty, normalized != oldKey {
+      var shortcuts = Defaults[.groupShortcuts]
+      shortcuts.remove(oldKey)
+      Defaults[.groupShortcuts] = shortcuts
+      KeyboardShortcuts.reset([KeyboardShortcuts.Name("group-\(oldKey)")])
+    }
+
+    g.key = normalized
+    onChange?(.group(g))
+    updateButtons(for: g)
+    updateValidationStyle(currentValidationError)
+
+    Events.send(.shortcutsChanged)
+  }
+
+  private func showIconMenu(anchor: NSView?) {
+    ConfigEditorUI.presentIconMenu(
+      anchor: anchor,
+      onPickAppIcon: { self.handlePickAppIcon() },
+      onPickSymbol: { self.handlePickSymbol() },
+      onClear: { self.handleClearIcon() }
+    )
+  }
+
+  @objc private func handlePickAppIcon() {
+    guard var g = currentGroup() else { return }
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.applicationBundle, .application]
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.directoryURL = URL(fileURLWithPath: "/Applications")
+    if panel.runModal() == .OK {
+      DispatchQueue.main.async {
+        g.iconPath = panel.url?.path
+        self.onChange?(.group(g))
+        self.updateIcon(for: g)
+      }
+    }
+  }
+
+  @objc private func handlePickSymbol() {
+    guard let anchor = iconButton as NSView? else { return }
+    presentSymbolPickerSheet(anchor: anchor, initial: currentGroup()?.iconPath, host: self) {
+      [weak self] picked in
+      guard let self, var g = self.currentGroup() else { return }
+      g.iconPath = picked?.isEmpty == true ? nil : picked
+      self.onChange?(.group(g))
+      self.updateIcon(for: g)
+    }
+  }
+
+  @objc private func handleClearIcon() {
+    guard var g = currentGroup() else { return }
+    DispatchQueue.main.async {
+      g.iconPath = nil
+      self.onChange?(.group(g))
+      self.updateIcon(for: g)
+    }
+  }
+
+  private func updateIcon(for group: Group) {
+    iconButton.image = group.resolvedIcon()
+  }
+
+  private func showMoreMenu(anchor: NSView?) {
+    let selectedNodes = getSelectedNodes?() ?? []
+    let openWithCount = selectedNodes.filter { node in
+      guard case .action(let action) = node.kind else { return false }
+      return action.type == .folder || action.type == .file || action.type == .url
+    }.count
+
+    ConfigEditorUI.presentContextualMenu(
+      anchor: anchor,
+      selectedCount: selectedNodes.count,
+      openWithCount: openWithCount,
+      onDuplicate: { self.onDuplicate?() },
+      onDelete: { self.onDelete?() },
+      onBulkDelete: { self.onBulkDelete?() },
+      onBulkSetOpenWith: { self.onBulkSetOpenWith?() },
+      onBulkSetAppIcon: { self.onBulkSetAppIcon?() },
+      onBulkSetSymbol: { [weak self] in self?.showBulkSymbolPicker() },
+      onBulkClearIcon: { self.onBulkClearIcon?() }
+    )
+  }
+
+  private func showBulkSymbolPicker() {
+    guard let anchor = moreBtn as NSView? else { return }
+    presentSymbolPickerSheet(anchor: anchor, initial: nil, host: self) { [weak self] picked in
+      guard let self, let symbol = picked, !symbol.isEmpty else { return }
+      self.onBulkSetSymbol?(symbol)
+    }
+  }
+}

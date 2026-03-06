@@ -1,0 +1,39 @@
+//
+//  Pulsate.swift
+//  Leader Key
+//
+//  Created by Lennart Egbers on 03.02.25.
+//
+
+import Foundation
+import SwiftUI
+
+public struct Pulsate: ViewModifier {
+  static let singleDurationS = 0.15
+
+  let duration: TimeInterval
+  let targetScale: CGFloat
+
+  public func body(content: Content) -> some View {
+    content
+      .scaleEffect(1.0)
+  }
+}
+
+extension View {
+  func pulsate(duration: TimeInterval = Pulsate.singleDurationS, targetScale: CGFloat = 1.3)
+    -> some View
+  {
+    self.modifier(Pulsate(duration: duration, targetScale: targetScale))
+  }
+}
+
+struct Pulsate_Preview: PreviewProvider {
+  static var previews: some View {
+    ZStack {
+      Text("●")
+        .font(.system(size: 28, weight: .semibold, design: .rounded))
+        .pulsate(duration: Pulsate.singleDurationS)
+    }.padding(32)
+  }
+}

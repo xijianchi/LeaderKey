@@ -1,0 +1,5 @@
+.DS_Store
+Updates/*
+*xcuserdata*
+default.profraw
+build/
